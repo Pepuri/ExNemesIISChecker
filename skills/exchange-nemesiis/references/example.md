@@ -36,6 +36,18 @@ Three path families appeared within three seconds. Repeated crawler requests and
 
 A separate peer requested only the health endpoint at a steady interval. Its schedule matched the approved monitor. Keep that activity as baseline context. Escalate if the peer changes behavior or independent host evidence appears.
 
-## 4. Conclusion
+## 4. Microsoft guidance coverage in this example
+
+| Check | Coverage | Observation | Next check |
+|---|---|---|---|
+| Defender events | Automated, selected names | Two 1116 records. One linked action. | Retrieve the second action or error by detection ID. |
+| Worker sequence | Partial | No matching child in available process records. Image loads unavailable. | Review endpoint process and image-load history for both windows. |
+| Published hashes and network indicators | Automated, evidence insufficient | The example provides no hash or destination records. | Verify Sysmon 1, 7, 3 and 22 coverage against the 15 December 2026 indicator set. |
+| AMSI and persistence | Manual | Not assessed. | Check configuration and approved transport agents. |
+| Patch status | Outside checker scope | Unknown. | Request update inventory. |
+
+The mixed requests are a project heuristic. Their proximity to an alert does not prove the Microsoft worker sequence.
+
+## 5. Conclusion
 
 The records support two detections and one unusual traffic cluster. Neither request attribution nor successful execution is established. Obtain the missing action and image-load records before closing the investigation.

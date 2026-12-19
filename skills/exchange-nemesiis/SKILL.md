@@ -14,6 +14,15 @@ Use the user's language for private explanations. Write public examples in Engli
 - For explicitly requested local collection use -Live on the authorized Windows host. Verify IIS site paths, channel access and available disk first. Do not probe services, modify settings, rotate keys or upload outputs.
 - For existing reports, import available CSVs directly. Do not pass CSV reports to -ReviewFolder. Treat Summary.html as a preview. Older bundles may lack RequestPatterns.csv. If only selected requests remain, state that full-period path frequency cannot be reconstructed.
 
+## Report Microsoft guidance coverage
+
+Use the [coverage matrix](references/guidance.md#microsoft-guidance-coverage-matrix) when reviewing results or explaining support. Separate implementation from evidence available in this case. Include a concise table with investigation question, automated/partial/manual/outside scope, observed evidence, and next check. Use the reader's language.
+
+- For each relevant source distinguish a match, no match in the retained interval, insufficient coverage, and not assessed. Cite event IDs and the observed interval. Do not report missing Sysmon data as a negative hash, network or DLL result.
+- State the indicator snapshot date. For current guidance requests, verify the linked Microsoft article and identify any differences. Never fetch observed infrastructure.
+- Distinguish the 10-second process rule from configurable IIS proximity. Describe local priorities and path patterns as project heuristics. Never claim full XDR query parity.
+- Summarize unique detection IDs, event counts, actions and unresolved IDs separately. Do not merge records with missing detection IDs. Treat AMSI, transport agents, certificate access and patch state as unverified unless supported by separate evidence.
+
 ## Analyze and explain
 
 1. Compare requested vs observed intervals per site and channel using Coverage.csv, EventCounts.csv and Gaps.csv. Report invalid rows, missing edges, internal empty dates and missing telemetry separately. Check UTC alignment, overlap and host count. Do not join across servers.
