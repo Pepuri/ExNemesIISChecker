@@ -1,0 +1,4 @@
+interface:
+  display_name: "Exchange NemesIIS"
+  short_description: "Review Exchange IIS evidence and generate a local checker"
+  default_prompt: "Use $exchange-nemesiis to review Exchange logs and explain request timelines in English."

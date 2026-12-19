@@ -1,0 +1,9 @@
+*.csv
+*.log
+*.evtx
+*.jsonl
+*.html
+*.zip
+*.png
+NemesIIS_*/
+Invoke-ExNemesIIS.ps1

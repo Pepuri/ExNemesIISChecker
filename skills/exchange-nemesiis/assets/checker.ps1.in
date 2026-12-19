@@ -1,0 +1,597 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+  Exchange / IIS NemesIIS historical evidence review, v1.2. Independent, not a Microsoft product.
+.DESCRIPTION
+  One server per run. Local Windows event channels (selected IDs, last 30 days by default)
+  plus IIS W3C files, or exported data. No probing, mitigation, policy changes or upload.
+  Protect the output as incident data. The HTML summary is a preview. Check Coverage.csv.
+  Source: https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/
+  Rules based on December 15, 2026 update. See the generated report for limitations.
+.EXAMPLE
+  .\Invoke-ExNemesIIS.ps1 -Live -OutputRoot .\Reports
+.EXAMPLE
+  .\Invoke-ExNemesIIS.ps1 -ReviewFolder .\Export
+.EXAMPLE
+  .\Invoke-ExNemesIIS.ps1 -Offline -EvtxRoot .\Case\Events -IisRoot .\Case\IIS
+#>
+[CmdletBinding(DefaultParameterSetName='Logs')]
+param(
+ [Parameter(ParameterSetName='Logs')][string[]]$IisRoot,
+ [Parameter(ParameterSetName='Logs')][string[]]$EvtxRoot,
+ [Parameter(ParameterSetName='Logs')][switch]$Offline,
+ [Parameter(ParameterSetName='Logs')][switch]$Live,
+ [Parameter(Mandatory,ParameterSetName='Previous')][string]$ReviewFolder,
+ [string]$OutputRoot=$PWD.Path,
+ [ValidateRange(1,3650)][int]$Days=30,
+ [ValidateRange(1,600)][int]$WindowSeconds=60
+)
+$ErrorActionPreference='Stop'
+$inv=[cultureinfo]::InvariantCulture
+$endUTC=[datetime]::UtcNow
+$startUTC=$endUTC.AddDays(-$Days)
+$fmt='yyyy-MM-dd HH:mm:ss.fff'
+$prev=$PSCmdlet.ParameterSetName -eq 'Previous'
+if(!$prev -and ([bool]$Live -eq [bool]$Offline)){throw "Select -Live or -Offline."}
+if($live -and !$IisRoot){$IisRoot=@("$env:SystemDrive\inetpub\logs\LogFiles")}
+if($Offline -and !$IisRoot -and !$EvtxRoot){throw 'Offline mode needs -IisRoot or -EvtxRoot.'}
+if($prev){$ReviewFolder=(Get-Item -LiteralPath $ReviewFolder).FullName}
+$base=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+$out=Join-Path $base ('NemesIIS_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+'_'+[guid]::NewGuid().ToString('N').Substring(0,6))
+[void][IO.Directory]::CreateDirectory($out)
+Write-Host "Report directory: $out"
+$utf=[Text.UTF8Encoding]::new($true)
+$channels=[ordered]@{
+ 'Microsoft-Windows-Windows Defender/Operational'=@(1116,1117,1118,1119,5007)
+ 'Security'=@(4688,4698,4702,1102)
+ 'Microsoft-Windows-Sysmon/Operational'=@(1,3,7,11,22)
+ 'Microsoft-Windows-TaskScheduler/Operational'=@(106,140,200)
+ 'System'=@(104,7045)
+ 'Application'=@(1000,1001,1026,1309)
+ 'Microsoft-Windows-PowerShell/Operational'=@(4104)
+}
+$hashes=@(
+ '3915ffe2f8f9bf922b3c2932bc36567d3502eb3d4ea39c6227ebb178715e5647',
+ '9a58148e4e1c76300bfb963558d0c8a66bee0a7f8a724ec91b6b3b05c0081b83',
+ '02c28d2dc4913434607a15947b93dc7c6185f7009f190bac8fc648e2d681fd41',
+ '31ded54b265bfca16fcf092de87066e39c57c492a80ad967b5d4cc21998c7ac3'
+)
+$domains=@('i.jiancai008.com','i.zhzy999.net','x.trustx.cc','i.vietnam852.com','site.jiancai008.com')
+$addresses=@('103.169.206.73','177.104.169.18')
+$worker='(?i)(?:^|[\\/])(?:w3wp|iisexpress)\.exe$'
+$tools='^(?:cmd|powershell|powershell_ise|pwsh|whoami|hostname|ipconfig|tasklist|netstat|net1?|route|certutil|curl|bitsadmin|wscript|cscript|mshta|schtasks|rundll32|regsvr32|nltest|systeminfo)\.exe$'
+$loader='^(?:iis|iisadmin(?:\.exe)?|dll|sihosts)\.exe$'
+$coverage=[Collections.Generic.List[object]]::new()
+$findings=[Collections.Generic.List[object]]::new()
+$workers=[Collections.Generic.List[object]]::new()
+$warnings=[Collections.Generic.List[string]]::new()
+$idStart=@{};$idEnd=@{};$hostsSeen=@{}; $counts=@{}; $patterns=@{};$dateMap=@{}; $ipMap=@{}; $seenFiles=@{}
+$stats=@{Requests=0L;Bad=0L;ParentsMissing=0L;Events=0L;Context=0L;MissingCmd=0L;Gaps=0;MissingFields=0;GuidMissing=0;Before=0L}
+$mode=if($live){'Live + W3C'}elseif($prev){'Offline JSONL'}else{'Offline EVTX / W3C'}
+function New-SourceState($kind,$path){
+ return @{Kind=$kind;Path=$path;N=0L;Outside=0L;Bad=0L;Min=$null;Max=$null;Error='';Note='';NoFields=$false}
+}
+function Close-SourceState($s){
+ $status=if($s.Error -and $s.N){'Partial'}elseif($s.Error){'Error'}elseif($s.Bad -or $s.NoFields){'Check'}elseif(!$s.N -and $s.Outside){'OutsideWindow'}elseif(!$s.N){'NoRows'}else{'OK'}
+ $coverage.Add([pscustomobject][ordered]@{Kind=$s.Kind;Source=$s.Path;Status=$status;Rows=$s.N;OutsideWindow=$s.Outside;Invalid=$s.Bad
+    FirstUTC=$(if($s.Min){$s.Min.ToString($fmt,$inv)});LastUTC=$(if($s.Max){$s.Max.ToString($fmt,$inv)})
+    Detail=("$($s.Error) $($s.Note)").Trim()})
+ $stats.Bad+=$s.Bad
+}
+function Add-SourceIssue($kind,$path,$why){
+ $s=New-SourceState $kind $path
+ $s.Error=$why
+ Close-SourceState $s
+}
+function Get-CaseFiles($roots,$mask){
+ foreach($root in $roots){
+  $errs=@()
+  $items=@(Get-ChildItem -LiteralPath $root -File -Force -Recurse -Filter $mask -ErrorAction SilentlyContinue -ErrorVariable errs)
+  foreach($er in $errs){Add-SourceIssue 'Scan' $root $er.Exception.Message}
+  if(!$items.Count -and !$errs.Count){Add-SourceIssue 'Scan' $root "No $mask files"}
+  foreach($it in $items){
+   if($it.Name -like $mask -and !$seenFiles.ContainsKey($it.FullName)){$seenFiles[$it.FullName]=1; $it.FullName}
+  }
+ }
+}
+function Add-Finding($e,$level,$rule,$detail,$join=$true){
+ $findings.Add([pscustomobject][ordered]@{
+  UTC=$e.T.ToString($fmt,$inv);KST=$e.T.AddHours(9).ToString($fmt,$inv);Priority=$level;Rule=$rule
+  Computer=$e.PC;Channel=$e.Ch;EventId=$e.ID;RecordId=$e.R;Evidence=$detail;Source=$e.S;LinkIIS=$join
+ })
+}
+function New-CsvWriter($name,$header){
+ $writer=[IO.StreamWriter]::new((Join-Path $out $name),$false,$utf)
+ $writer.WriteLine($header)
+ return $writer
+}
+function Write-SafeRow($writer,[object[]]$cells){
+ $line=foreach($v in $cells){
+  $str=([string]$v) -replace '[\x00-\x1f]',' '
+  if($str -match '^[\s\uFEFF]*[=+@-]' -and $str -notmatch '^-\d+(?:\.\d+)?$'){$str="'"+$str}
+  '"'+$str.Replace('"','""')+'"'
+ }
+ $writer.WriteLine(($line -join ','))
+}
+function Export-CaseRows($name,$header,$rows){
+ $w=New-CsvWriter $name $header
+ $cols=$header.Split(',')
+ try{foreach($row in $rows){$arr=foreach($col in $cols){[string]$row.$col};Write-SafeRow $w $arr}}
+ finally{$w.Dispose()}
+}
+function Get-ReadStream([string]$path){
+ $file=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ return [IO.StreamReader]::new($file,[Text.Encoding]::UTF8,$true)
+}
+function Read-ReviewXml([string]$str){
+ $doc=[xml]::new()
+ $doc.XmlResolver=$null
+ if($str -match '<!DOCTYPE'){throw 'Unexpected DTD'}
+ $doc.LoadXml($str)
+ return $doc
+}
+function Read-EventXml($doc,$s){
+ $sys=$doc.Event.System
+ $ch=[string]$sys.Channel; $id=[int]$sys.GetElementsByTagName('EventID')[0].InnerText
+ if(!$ch -or !$id){throw 'Missing channel or event ID'}
+ if(!$channels.Contains($ch) -or $channels[$ch] -notcontains $id){return}
+ $pc=([string]$sys.Computer).Trim().ToLowerInvariant()
+ if(!$pc){throw 'Missing computer'}
+ $dt=[datetimeoffset]::Parse([string]$sys.TimeCreated.SystemTime,$inv).UtcDateTime
+ if($dt -lt $startUTC -or $dt -gt $endUTC){$s.Outside++;return}
+ $e=@{T=$dt;PC=$pc;Ch=$ch;ID=$id;R=[string]$sys.EventRecordID;S=$s.Path}
+ $hostsSeen[$pc]=1
+ $slot="$ch/$id"
+ $counts[$slot]++
+ if(!$idStart[$slot] -or $dt -lt $idStart[$slot]){$idStart[$slot]=$dt}
+ if(!$idEnd[$slot] -or $dt -gt $idEnd[$slot]){$idEnd[$slot]=$dt}
+ $s.N++; $stats.Events++
+ if(!$s.Min -or $dt -lt $s.Min){$s.Min=$dt}
+ if(!$s.Max -or $dt -gt $s.Max){$s.Max=$dt}
+ $d=@{}
+ foreach($node in $doc.GetElementsByTagName('Data')){
+  if($node.HasAttribute('Name')){$d[$node.GetAttribute('Name')]=$node.InnerText}
+ }
+ if($ch -eq 'Microsoft-Windows-Windows Defender/Operational'){
+  $name=[string]$d['Threat Name']
+  if(!$name){$name=[string]$d.ThreatName}
+  if($id -eq 5007){
+   if($d['New Value'] -match '\\Exclusions\\(Paths|Processes)\\' -and $d['New Value'] -match '(?i)\\(?:iis|iisadmin(?:\.exe)?|dll|dllhost|sihosts)\.exe\b'){
+    Add-Finding $e 'P2' 'ExclusionChange' 'Defender 5007 / exclusion mentions a campaign filename'
+   }
+  }elseif($name -match 'IISNemes|NemesIIS|CVE-2026-142748|IISMemLeak|IISAuthBypass|IISLeak|Convagent\.(DA|DB)'){
+   $rule=if($id -eq 1116){'AVDetection'}elseif($id -eq 1117){'AVAction'}else{'AVActionError'}
+   $priority=if($name -match '^Worm:.*IISNemes|Convagent\.(DA|DB)' -or $id -in 1118,1119){'P1'}else{'P2'}
+   $detail="$name | $($d['Action Name']) | $($d['Detection ID']) | $($d['Execution Name']) | $($d['Error Code'])"
+   Add-Finding $e $priority $rule $detail
+  }
+  return
+ }
+ if(($ch -eq 'Security' -and $id -eq 1102) -or ($ch -eq 'System' -and $id -eq 104 -and $sys.Provider.Name -eq 'Microsoft-Windows-Eventlog')){
+  Add-Finding $e 'P3' 'LogClear' 'Check event log retention and administrator activity' $false
+  return
+ }
+ if(($ch -eq 'Security' -and $id -in 4698,4702) -or $ch -like '*TaskScheduler*'){
+  if($d.TaskName -match '(^|\\)WinDefUpd(Boot)?$'){Add-Finding $e 'P1' 'TaskName' $d.TaskName}
+  return
+ }
+ if($ch -eq 'System' -and $id -eq 7045 -and $d.ImagePath -match '(?i)\\(?:iis|iisadmin(?:\.exe)?|dll|sihosts)\.exe\b'){
+  Add-Finding $e 'P2' 'ServiceNameLead' $d.ServiceName
+  return
+ }
+ if($ch -eq 'Application' -and $doc.InnerText -match '\bw3wp\.exe\b'){
+  Add-Finding $e 'P3' 'WorkerError' 'IIS worker mentioned in Application error event' $false
+  return
+ }
+ if($id -eq 4104 -and $d.ScriptBlockText -notmatch 'function Read-EventXml|function Read-WebLog' -and $d.ScriptBlockText -match '(?i)\bartex[-_](?:P5-)?[0-9]+|autohunt/1\.0'){
+  Add-Finding $e 'P2' 'ScriptMarker' 'Campaign-like string in script block; check for analyst activity'
+  return
+ }
+ $sm=$ch -eq 'Microsoft-Windows-Sysmon/Operational'
+ if($sm -and $id -in 1,7){
+  foreach($item in ([string]$d.Hashes -split '[,;]')){
+   if($item.Trim() -match '^SHA256=([0-9a-f]{64})$' -and $hashes -contains $Matches[1]){
+    Add-Finding $e 'P1' 'KnownSHA256' $Matches[1]
+   }
+  }
+ }
+ if($sm -and $id -in 3,22){
+  $dns=if($id -eq 22){([string]$d.QueryName).TrimEnd('.')}else{([string]$d.DestinationHostname).TrimEnd('.')}
+  if($domains -contains $dns -or $addresses -contains $d.DestinationIp){
+   Add-Finding $e 'P2' 'NetworkIndicator' "$dns $($d.DestinationIp) | $($d.Image)"
+  }
+  return
+ }
+ if($sm -and $id -eq 11 -and $d.Image -match $worker -and $d.TargetFilename -match '\.(aspx|ashx|asmx|asax|asp|exe|ps1|config|dll)$' -and $d.TargetFilename -notmatch '\\Temporary ASP\.NET Files\\'){
+  Add-Finding $e 'P2' 'WorkerFileWrite' $d.TargetFilename
+  return
+ }
+ $type='';$guidText='';$num='';$image='';$child=''
+ if($sm -and $id -eq 7){
+  if($d.Image -notmatch $worker -or $d.ImageLoaded -notmatch '(?:^|[\\/])App_Web_[^\\/]*\.dll$'){return}
+  $type='DLL';$guidText=$d.ProcessGuid;$num=$d.ProcessId;$image=$d.ImageLoaded
+ }elseif(($sm -and $id -eq 1) -or ($ch -eq 'Security' -and $id -eq 4688)){
+  if($sm){$parent=$d.ParentImage;$guidText=$d.ParentProcessGuid;$num=$d.ParentProcessId;$image=$d.Image}
+  else{$parent=$d.ParentProcessName;$num=$d.ProcessId;$image=$d.NewProcessName}
+  $child=([string]$image -split '[\\/]')[-1]
+  if($child -match $loader -or ($child -eq 'dllhost.exe' -and $image -notmatch '\\Windows\\(System32|SysWOW64)\\dllhost\.exe$')){
+   Add-Finding $e 'P2' 'FilenameLead' "$image | filename alone is not proof"
+  }
+  if(!$parent -or $parent -eq '-'){$stats.ParentsMissing++;return}
+  if($parent -notmatch $worker -or !$child){return}
+  if(!$d.CommandLine -or $d.CommandLine -eq '-'){$stats.MissingCmd++}
+  if($child -eq 'vbc.exe'){$type='VBC'}
+  elseif($child -in 'csc.exe','cvtres.exe','conhost.exe','werfault.exe','wermgr.exe'){return}
+  else{$type='Child'}
+ }else{return}
+ $leaf=([string]$image -split '[\\/]')[-1]
+ $key=''; $quality='None'; $g=[guid]::Empty
+ if($sm -and [guid]::TryParse([string]$guidText,[ref]$g) -and $g -ne [guid]::Empty){
+  $key="$pc|GUID|$g";$quality='GUID'
+ }elseif(!$sm -and $num -match '^(0x[0-9a-f]+|[0-9]+)$'){
+  $value=if($num -like '0x*'){[Convert]::ToInt64($num,16)}else{[long]$num}
+  if($value -gt 0){$key="$pc|PID|$value";$quality='PID'}
+ }
+ if(!$key){$stats.GuidMissing++}
+ if($type -eq 'Child' -and $child -match $tools){
+  Add-Finding $e 'P2' 'WorkerTool' "$leaf | worker $num | $guidText"
+ }
+ if($key){
+  $workers.Add([pscustomobject]@{T=$dt;Key=$key;Type=$type;Leaf=$leaf;Event=$e;Match=$quality})
+ }
+}
+
+function Read-CaseEvents($path,$kind){
+ $s=New-SourceState $kind $path
+ $reader=$null
+ Write-Host "[$kind] $path"
+ try{
+  if($kind -eq 'JSON'){
+   $reader=Get-ReadStream $path
+   while($null -ne ($line=$reader.ReadLine())){
+    try{
+     if($line -notmatch '"Id"\s*:\s*(?:1|3|7|11|22|104|106|140|200|1000|1001|1026|1102|1116|1117|1118|1119|1309|4104|4688|4698|4702|5007|7045)\s*[,}]' -and $line -match '"Id"\s*:\s*\d+\s*,.*"XML"\s*:'){continue}
+     $obj=ConvertFrom-Json -InputObject $line
+     if(!$obj.XML){throw 'No XML field'}
+     Read-EventXml (Read-ReviewXml $obj.XML) $s
+    }catch{$s.Bad++;if(!$s.Note){$s.Note=$_.Exception.Message}}
+   }
+  }else{
+   if($kind -eq 'EVTX'){$filter=@{Path=$path;Id=[int[]]$allIDs}}
+   else{$filter=@{LogName=$path;Id=[int[]]$channels[$path]}}
+   $filter.StartTime=$startUTC
+   $filter.EndTime=$endUTC
+   Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
+    $rec=$_
+    try{Read-EventXml (Read-ReviewXml $rec.ToXml()) $s}
+    catch{$s.Bad++;if(!$s.Note){$s.Note=$_.Exception.Message}}
+    finally{$rec.Dispose()}
+   }
+  }
+ }catch{
+  if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$s.Note='No selected IDs in retained records'}
+  else{$s.Error=$_.Exception.Message}
+ }finally{if($reader){$reader.Dispose()};Close-SourceState $s}
+}
+$allIDs=@($channels.Values | ForEach-Object {$_} | Sort-Object -Unique)
+if($prev){
+ Read-CaseEvents (Join-Path $ReviewFolder 'Events.jsonl') 'JSON'
+ $oldSummary=Join-Path $ReviewFolder 'Summary.csv'
+ if(Test-Path -LiteralPath $oldSummary){
+  try{
+   foreach($prior in (Import-Csv -LiteralPath $oldSummary -Encoding UTF8)){
+    if($prior.Status -ne 'OK'){Add-SourceIssue 'Prior' $prior.Source $prior.Status}
+   }
+  }catch{Add-SourceIssue 'Prior' $oldSummary $_.Exception.Message}
+ }else{$warnings.Add("Missing prior Summary.csv. Original collection errors unknown.")}
+ $warnings.Add("Only exported events are available.")
+}else{
+ if($live){foreach($chName in $channels.Keys){Read-CaseEvents $chName 'Channel'}}
+ if($EvtxRoot){foreach($path in (Get-CaseFiles $EvtxRoot '*.evtx')){Read-CaseEvents $path 'EVTX'}}
+}
+# Keep the last compiler and DLL per worker. PID-only evidence is never treated as a GUID match.
+$last=@{}
+foreach($w in ($workers | Sort-Object T,@{Expression={if($_.Type -eq 'Child'){1}else{0}}})){
+ if(!$last.ContainsKey($w.Key)){$last[$w.Key]=@{}}
+ $pair=$last[$w.Key]
+ if($w.Type -ne 'Child'){$pair[$w.Type]=$w;continue}
+ $evidence=@()
+ foreach($kind in 'VBC','DLL'){
+  $anchor=$pair[$kind]
+  if(!$anchor){continue}
+  $delay=($w.T-$anchor.T).TotalSeconds
+  if($delay -ge 0 -and $delay -le 10){
+   $evidence+="$($anchor.Leaf) #$($anchor.Event.R) +$($delay.ToString('0.###',$inv))s"
+  }
+ }
+ if($evidence.Count){
+  $rule='ChainPID';$p='P2'
+  if($w.Match -eq 'GUID'){$rule='ChainGUID';if($w.Leaf -match $tools -or $evidence.Count -gt 1){$p='P1'}}
+  Add-Finding $w.Event $p $rule "$($w.Key) | $($evidence -join ' / ') -> $($w.Leaf)"
+ }
+}
+$workers.Clear();$last.Clear()
+$ordered=@($findings | Sort-Object UTC,Priority,Rule)
+$firstAV=$ordered | Where-Object {$_.Rule -eq 'AVDetection' -and $_.Evidence -match 'IISNemes|NemesIIS|CVE-2026-142748'} | Select-Object -First 1
+$avTime=$null
+if($firstAV -and $hostsSeen.Count -eq 1){$avTime=[datetime]::ParseExact($firstAV.UTC,$fmt,$inv)}
+$anchors=@()
+if($hostsSeen.Count -gt 1){$warnings.Add("Multiple hosts. Time correlation disabled. Separate by server.")}
+else{$anchors=@($ordered | Where-Object {$_.LinkIIS})}
+[long[]]$times=@(foreach($a in $anchors){[datetime]::ParseExact($a.UTC,$fmt,$inv).Ticks})
+$episodes=@(if($hostsSeen.Count -eq 1){
+ foreach($hit in ($ordered | Where-Object {$_.Rule -eq 'AVDetection' -and $_.Evidence -match 'IISNemes|NemesIIS|CVE-2026-142748'} | Select-Object -First 10)){
+  [pscustomobject]@{At=[datetime]::ParseExact($hit.UTC,$fmt,$inv);Record=$hit.RecordId;Rows=@{};Total=0}
+ }
+})
+[long]$tickWindow=[timespan]::FromSeconds($WindowSeconds).Ticks
+$contextFile=New-CsvWriter 'IISContext.csv' 'UTC,KST,Reason,NearestRule,EventRecordId,EventChannel,RequestMinusEventSeconds,BeforeFirstDetection,ClientIP,Method,Path,HTTP,Source,Line'
+function Read-WebLog([string]$path,$json){
+ $kind=if($json){'RequestsJSON'}else{'W3C'}
+ $s=New-SourceState $kind $path
+ $r=$null;$lineNo=0;$idx=@{};$site=[IO.Path]::GetDirectoryName($path);$colCount=0
+ try{
+  $r=Get-ReadStream $path
+  while($null -ne ($line=$r.ReadLine())){
+   $lineNo++
+   if(!$line){continue}
+   if(!$json -and $line[0] -eq '#'){
+    if($line -match '^#Fields:\s*(.+)$'){
+     $f=$Matches[1].Trim() -split '\s+';$idx=@{};$colCount=$f.Count
+     for($j=0;$j -lt $f.Count;$j++){$idx[$f[$j]]=$j}
+     foreach($field in 'date','time','cs-method','c-ip','cs-uri-stem','sc-status'){
+      if(!$idx.ContainsKey($field)){$s.NoFields=$true;$s.Note='Some W3C fields missing'}
+     }
+    }
+    continue
+   }
+   $dt=[datetime]::MinValue;$ua='';$rowPath=$path;$rowNo=$lineNo
+   if($json){
+    try{
+     $obj=ConvertFrom-Json -InputObject $line
+     if(!$obj.UTC -or !$obj.Source){throw 'Missing UTC/source'}
+     if($obj.UTC -is [datetime]){$dt=$obj.UTC.ToUniversalTime()}
+     else{$dt=[datetimeoffset]::Parse([string]$obj.UTC,$inv).UtcDateTime}
+     $addr=[string]$obj.IP;$method=[string]$obj.Method;$uri=[string]$obj.URI;$status=[string]$obj.Status
+     $rowPath=[string]$obj.Source;$rowNo=$obj.Line;$site=[IO.Path]::GetDirectoryName($rowPath)
+    }catch{$s.Bad++;continue}
+   }else{
+    $v=$line.Trim() -split '\s+'
+    if(!$idx.ContainsKey('date') -or !$idx.ContainsKey('time') -or $v.Count -ne $colCount){$s.Bad++;continue}
+    if(![datetime]::TryParseExact(($v[$idx.date]+' '+$v[$idx.time]),'yyyy-MM-dd HH:mm:ss',$inv,[Globalization.DateTimeStyles]::None,[ref]$dt)){$s.Bad++;continue}
+    $addr=if($idx.ContainsKey('c-ip')){$v[$idx['c-ip']]}else{''}
+    $method=if($idx.ContainsKey('cs-method')){$v[$idx['cs-method']]}else{''}
+    $uri=if($idx.ContainsKey('cs-uri-stem')){$v[$idx['cs-uri-stem']]}else{''}
+    $status=if($idx.ContainsKey('sc-status')){$v[$idx['sc-status']]}else{''}
+    if($idx.ContainsKey('cs(User-Agent)')){$ua=$v[$idx['cs(User-Agent)']]}
+   }
+   if($dt.Ticks -lt $startUTC.Ticks -or $dt.Ticks -gt $endUTC.Ticks){$s.Outside++;continue}
+   if(!$addr -or $addr -eq '-' -or !$uri){$stats.MissingFields++}
+   $s.N++;$stats.Requests++
+   if(!$s.Min -or $dt -lt $s.Min){$s.Min=$dt}
+   if(!$s.Max -or $dt -gt $s.Max){$s.Max=$dt}
+   if(!$dateMap.ContainsKey($site)){$dateMap[$site]=@{}}
+   $dateMap[$site][$dt.Date]=1
+   $nearest=$null;$delta='';$why='';$isBefore=''
+   if($avTime){$isBefore=($dt -lt $avTime)}
+   if($times.Length){
+    $k=[array]::BinarySearch($times,[long]$dt.Ticks)
+    if($k -lt 0){
+     $k=-1-$k
+     if($k -eq $times.Length -or ($k -gt 0 -and ($dt.Ticks-$times[$k-1]) -le ($times[$k]-$dt.Ticks))){$k--}
+    }
+    if([math]::Abs($dt.Ticks-$times[$k]) -le $tickWindow){
+     $nearest=$anchors[$k];$why='TimeOnly'
+     $delta=(($dt.Ticks-$times[$k])/10000000.0).ToString('0.###',$inv)
+    }
+   }
+   if($addresses -contains $addr -or $uri -match '^/(?:sys/(?:iis|sihosts)\.exe|iispost\.php)$' -or $ua -eq 'autohunt/1.0'){
+    $why='IndicatorText'
+   }
+   $route=($uri -split '\?',2)[0]
+   $family=switch -Regex ($route){
+    '^/(?:owa/)?robots\.txt$' {'Crawler';break}
+    '^/owa/(?:auth/)?error(?:cd|\d*)\.aspx$' {'ErrorPage';break}
+    '^/[^/]+/healthcheck\.htm$' {'Health';break}
+    '^/(?:\.env(?:\.[^/]*)?|\.git/config|wp-login\.php|phpmyadmin/?)$' {'UnrelatedResource';break}
+   }
+   if($family){
+    $minute=$dt.ToString('yyyy-MM-dd HH:mm',$inv)
+    $bucket="$minute|$site|$addr"
+    if(!$patterns.ContainsKey($bucket)){
+     $patterns[$bucket]=@{Minute=$minute;Peer=$addr;Site=$site;Kinds=@{};N=0;Errors=0;First=$dt;Last=$dt}
+    }
+    $group=$patterns[$bucket]
+    $group.Kinds[$family]=1
+    $group.N++
+    if($status -match '^[45]\d\d$'){$group.Errors++}
+    if($dt -lt $group.First){$group.First=$dt}
+    if($dt -gt $group.Last){$group.Last=$dt}
+    if(!$why){$why='PathPattern'}
+   }
+   if(!$why){continue}
+   $stats.Context++
+   foreach($ep in $episodes){
+    $diff=($dt-$ep.At).TotalSeconds
+    if([math]::Abs($diff) -gt $WindowSeconds){continue}
+    $ep.Total++
+    $route=($uri -split '\?',2)[0]
+    if($route -notmatch '^/(?:owa/|owa/auth/logon\.aspx|owa/(?:auth/)?error(?:cd|\d*)\.aspx|owa/robots\.txt|owa/healthcheck\.htm|ews/exchange\.asmx|autodiscover/autodiscover\.xml|robots\.txt|ecp/)?$'){$route='[other path]'}
+    $verb=if($method -match '^(GET|POST|HEAD|OPTIONS)$'){$method}else{'OTHER'}
+    $code=if($status -match '^[1-5][0-9]{2}$'){$status}else{'?'}
+    $key="$($dt.Ticks)|$verb|$route|$code"
+    if($ep.Rows.ContainsKey($key)){$ep.Rows[$key].Count++}
+    elseif($ep.Rows.Count -lt 100){
+     $ep.Rows[$key]=[pscustomobject]@{UTC=$dt.ToString($fmt,$inv);Path="$verb $route";HTTP=$code;Count=1;Delta=$diff.ToString('+0.###;-0.###;0',$inv)}
+    }
+   }
+   if($isBefore -eq $true){$stats.Before++}
+   if($addr -and $addr -ne '-'){
+    if(!$ipMap.ContainsKey($addr)){$ipMap[$addr]=@{ClientIP=$addr;Requests=0;POST=0;HTTP5xx=0;First=$dt;Last=$dt}}
+    $ipRow=$ipMap[$addr];$ipRow.Requests++
+    if($method -eq 'POST'){$ipRow.POST++}
+    if($status -like '5??'){$ipRow.HTTP5xx++}
+    if($dt -lt $ipRow.First){$ipRow.First=$dt}
+    if($dt -gt $ipRow.Last){$ipRow.Last=$dt}
+   }
+   $uri=($uri -split '\?',2)[0]
+   Write-SafeRow $contextFile @($dt.ToString($fmt,$inv),$dt.AddHours(9).ToString($fmt,$inv),$why,$nearest.Rule,$nearest.RecordId,$nearest.Channel,$delta,$isBefore,$addr,$method,$uri,$status,$rowPath,$rowNo)
+  }
+ }catch{
+  if($_.Exception -is [IO.IOException] -and $_.InvocationInfo.Line -like '*Write-SafeRow*'){throw}
+  $s.Error=$_.Exception.Message
+ }finally{if($r){$r.Dispose()};Close-SourceState $s}
+}
+try{
+ if($prev){Read-WebLog (Join-Path $ReviewFolder 'Requests.jsonl') $true}
+ else{
+  $webFiles=@(Get-CaseFiles $IisRoot '*.log')
+  $n=0
+  foreach($path in $webFiles){
+   $n++
+   if($n -eq 1 -or $n%20 -eq 0 -or $n -eq $webFiles.Count){Write-Host "W3C $n / $($webFiles.Count)"}
+   Read-WebLog $path $false
+  }
+ }
+}finally{$contextFile.Dispose()}
+
+
+$patternRows=@(foreach($group in $patterns.Values){
+ $flag=if(!$group.Peer -or $group.Peer -eq '-'){'UnknownPeer'}
+ elseif($group.Kinds.Count -gt 1){'MixedPaths'}
+ elseif($group.Kinds.ContainsKey('UnrelatedResource')){'ResourceProbe'}
+ elseif($group.Kinds.ContainsKey('Health')){'HealthOnly'}
+ elseif($group.N -ge 5){'RepeatedPathFamily'}
+ else{'ContextOnly'}
+ [pscustomobject]@{MinuteUTC=$group.Minute;ClientIP=$group.Peer;Site=$group.Site;Review=$flag;Families=(($group.Kinds.Keys | Sort-Object) -join ', ');Requests=$group.N;HTTP4xx5xx=$group.Errors;SpanSeconds=($group.Last-$group.First).TotalSeconds}
+})
+Export-CaseRows 'RequestPatterns.csv' 'MinuteUTC,ClientIP,Site,Review,Families,Requests,HTTP4xx5xx,SpanSeconds' ($patternRows | Sort-Object MinuteUTC)
+$alerts=@($patternRows | Where-Object {$_.Review -in 'MixedPaths','ResourceProbe','RepeatedPathFamily'} | Sort-Object MinuteUTC)
+$gaps=[Collections.Generic.List[object]]::new()
+$sites=foreach($site in ($dateMap.Keys | Sort-Object)){
+ $siteDates=@($dateMap[$site].Keys | Sort-Object)
+ $skipped=0
+ for($i=1;$i -lt $siteDates.Count;$i++){
+  $missing=($siteDates[$i]-$siteDates[$i-1]).Days-1
+  if($missing -gt 0){
+   $skipped+=$missing
+   $gaps.Add([pscustomobject]@{Site=$site;StartUTC=$siteDates[$i-1].AddDays(1).ToString('yyyy-MM-dd');EndUTC=$siteDates[$i].AddDays(-1).ToString('yyyy-MM-dd');Days=$missing})
+  }
+ }
+ [pscustomobject]@{Site=$site;FirstUTC=$siteDates[0].ToString('yyyy-MM-dd');LastUTC=$siteDates[-1].ToString('yyyy-MM-dd');Days=$siteDates.Count;Gaps=$skipped}
+}
+$ipRows=foreach($it in $ipMap.Values){
+ [pscustomobject]@{ClientIP=$it.ClientIP;Requests=$it.Requests;POST=$it.POST;HTTP5xx=$it.HTTP5xx;FirstUTC=$it.First.ToString($fmt,$inv);LastUTC=$it.Last.ToString($fmt,$inv)}
+}
+$ipRows=@($ipRows | Sort-Object -Property Requests -Descending)
+$byId=foreach($chName in $channels.Keys){
+ foreach($eventId in $channels[$chName]){
+  [pscustomobject]@{Channel=$chName;EventId=$eventId;Rows=[long]$counts["$chName/$eventId"]
+    FirstUTC=$(if($idStart["$chName/$eventId"]){$idStart["$chName/$eventId"].ToString($fmt,$inv)})
+    LastUTC=$(if($idEnd["$chName/$eventId"]){$idEnd["$chName/$eventId"].ToString($fmt,$inv)})}
+ }
+}
+Export-CaseRows 'Findings.csv' 'UTC,KST,Priority,Rule,Computer,Channel,EventId,RecordId,Evidence,Source,LinkIIS' $ordered
+Export-CaseRows 'Coverage.csv' 'Kind,Source,Status,Rows,OutsideWindow,Invalid,FirstUTC,LastUTC,Detail' $coverage
+Export-CaseRows 'EventCounts.csv' 'Channel,EventId,Rows,FirstUTC,LastUTC' $byId
+Export-CaseRows 'ContextIPs.csv' 'ClientIP,Requests,POST,HTTP5xx,FirstUTC,LastUTC' $ipRows
+Export-CaseRows 'Gaps.csv' 'Site,StartUTC,EndUTC,Days' $gaps
+$errorsFound=@($coverage | Where-Object {$_.Status -notin 'OK','OutsideWindow'})
+if($errorsFound.Count){$warnings.Add("$($errorsFound.Count) incomplete or empty sources. $($stats.Bad) invalid rows. See Coverage.csv.")}
+if(!$stats.Requests){$warnings.Add("No valid IIS requests. Check paths and W3C headers.")}
+if(!$stats.Events){$warnings.Add("No selected events. Execution and AV activity unknown.")}
+if(!$counts['Security/4688'] -and !$counts['Microsoft-Windows-Sysmon/Operational/1']){$warnings.Add("No 4688 or Sysmon 1. Child processes unknown.")}
+if(!$counts['Microsoft-Windows-Sysmon/Operational/7']){$warnings.Add("No Sysmon 7. Check MDE image loads.")}
+if(!$counts['Microsoft-Windows-Sysmon/Operational/3'] -and !$counts['Microsoft-Windows-Sysmon/Operational/22']){$warnings.Add("No Sysmon 3 or 22. Network and DNS coverage missing.")}
+if($avTime){
+ foreach($slot in 'Security/4688','Microsoft-Windows-Sysmon/Operational/1','Microsoft-Windows-Sysmon/Operational/7'){
+  if($idStart[$slot] -and ($avTime -lt $idStart[$slot] -or $avTime -gt $idEnd[$slot])){
+   $warnings.Add("$slot does not span the first detection.")
+  }
+ }
+}
+if(!$firstAV){$warnings.Add("No matching 1116 anchor for before/after analysis.")}
+if($stats.ParentsMissing -or $stats.GuidMissing -or $stats.MissingCmd){$warnings.Add("Missing parent images $($stats.ParentsMissing), worker IDs $($stats.GuidMissing), command lines $($stats.MissingCmd).")}
+if($stats.MissingFields){$warnings.Add("Missing IP or path in $($stats.MissingFields) requests.")}
+if($gaps.Count){$warnings.Add("$($gaps.Count) internal date gaps. Check retention and site activity.")}
+if($live -and $EvtxRoot){$warnings.Add("Live and archived events may overlap.")}
+$high=@($ordered | Where-Object {$_.Priority -eq 'P1'})
+$review=@($ordered | Where-Object {$_.Priority -eq 'P2'})
+
+if(!$counts['Microsoft-Windows-Windows Defender/Operational/1116']){$warnings.Add("No Defender 1116 records. Collection coverage unknown.")}
+$verdict=if($high.Count){"Investigate priority evidence"}elseif($review.Count){"Review matching activity"}elseif($alerts.Count){"Review unusual request patterns"}elseif(!$stats.Events -or !$stats.Requests){"Insufficient logs"}else{"No P1 or P2 matches in observed data"}
+$pcText=if($hostsSeen.Count){($hostsSeen.Keys | Sort-Object) -join ', '}elseif($live){$env:COMPUTERNAME}else{'Unknown'}
+function ConvertTo-ReportText($v){return [Net.WebUtility]::HtmlEncode([string]$v)}
+function New-TableHtml($data,$props,$labels){
+ $b=[Text.StringBuilder]::new()
+ [void]$b.Append('<div class="scroll"><table><thead><tr>')
+ foreach($cell in $labels){[void]$b.Append('<th>'+(ConvertTo-ReportText $cell)+'</th>')}
+ [void]$b.Append('</tr></thead><tbody>')
+ $num=0
+ foreach($row in $data){
+  $num++
+  [void]$b.Append('<tr>')
+  foreach($prop in $props){[void]$b.Append('<td>'+(ConvertTo-ReportText $row.$prop)+'</td>')}
+  [void]$b.Append('</tr>')
+ }
+ if(!$num){[void]$b.Append('<tr><td colspan="8">No records</td></tr>')}
+ [void]$b.Append('</tbody></table></div>')
+ return $b.ToString()
+}
+$preview=@($ordered | Sort-Object Priority,UTC | Select-Object -First 40)
+$top=@($ipRows | Select-Object -First 12)
+$warningHtml=foreach($warn in $warnings){'<li>'+(ConvertTo-ReportText $warn)+'</li>'}
+$warnBlock=if($warnings.Count){'<section class="warn"><h2>Coverage and limitations</h2><ul>'+($warningHtml -join '')+'</ul></section>'}else{''}
+$timeline=if(!$episodes.Count){'<p>No single-host detection timeline available.</p>'}else{
+ $number=0
+ foreach($ep in $episodes){
+  $number++
+  $label=if($number -eq 1){'First observed'}else{"Follow-up $number"}
+  "<h3>$label · $($ep.At.ToString($fmt,$inv)) UTC · record $(ConvertTo-ReportText $ep.Record)</h3>"
+  $rows=@($ep.Rows.Values)+@([pscustomobject]@{UTC=$ep.At.ToString($fmt,$inv);Path='Defender detection (1116)';Delta='0';HTTP='';Count=''})
+  New-TableHtml ($rows | Sort-Object UTC) @('UTC','Path','HTTP','Count','Delta') @('UTC','Method and path','HTTP','Count','Delta (s)')
+  if(!$ep.Total){'<p>No retained requests in this window. Check coverage before drawing conclusions.</p>'}
+  else{"<p>$($ep.Total) nearby requests. Up to 100 distinct groups shown in input order, sorted here by time. Timing alone cannot identify the triggering request.</p>"}
+ }
+}
+$summary=@"
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>Exchange | NemesIIS evidence review</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.65 'Malgun Gothic','Segoe UI',sans-serif;margin:0;color:#132c3e;background:#eff4f7}
+main{max-width:1180px;margin:auto;padding:28px 18px}header,section{background:white;padding:22px 26px;margin-bottom:15px;border-radius:12px}
+header{background:#10304a;color:white}header small{color:#9ee1d7}h1{font-size:27px;margin:8px 0}h2{font-size:18px;margin:0 0 9px}
+p,ul{margin:7px 0}ul{padding-left:21px}.warn{border-left:5px solid #c77a15;background:#fff8e9}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0}
+.grid div{background:#204661;padding:12px 16px;border-radius:8px}.grid b{display:block;font-size:25px;color:#a9f3e3}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px;text-align:left;border-bottom:1px solid #d9e4ea;vertical-align:top;overflow-wrap:anywhere}
+th{color:#285567;background:#edf5f7}td:first-child{min-width:96px}.scroll{overflow:auto}tr:nth-child(even){background:#f8fafb}
+a{color:#075d78}small{color:#4d6676}h1,header,p{overflow-wrap:anywhere}@media print{body,header,.grid div{background:white;color:black}.grid b,header small{color:#13475a}main{padding:0}tr{break-inside:avoid}h2{break-after:avoid}}
+</style></head><body><main><header><small>EXCHANGE / IIS · CVE-2026-142748 · PRIVATE REPORT</small>
+<h1>$verdict</h1><p>$mode · $Days days ending $($endUTC.ToString($fmt,$inv)) UTC</p>
+<div class="grid"><div>P1 matches<b>$($high.Count)</b></div><div>P2 matches<b>$($review.Count)</b></div><div>Selected events<b>$($stats.Events)</b></div><div>IIS requests<b>$($stats.Requests)</b></div><div>Context rows<b>$($stats.Context)</b></div></div>
+<p>Multiple rules may match one incident. A detection alone cannot prove execution. No matches cannot exclude compromise.</p></header>
+$warnBlock
+<section><h2>1. Host evidence</h2>
+$(New-TableHtml $preview @('Priority','UTC','Rule','EventId','RecordId') @('Priority','UTC','Rule','ID','Record'))
+<p>First 40 by priority. Match Defender detections to actions and errors by detection ID in Findings.csv. Verify worker GUIDs, module loads and process ancestry in the original telemetry. PID reuse and routine compilation can produce misleading matches.</p></section>
+<section><h2>2. Requests around Defender detections</h2>
+<p>First ten matching IISNemes detections. Each window spans ±$WindowSeconds seconds. A negative delta precedes the alert. Overlapping windows may share rows. Treat the peer as a proxy only after verifying its role.</p>
+$timeline
+<p>HTTP success does not establish code execution. A redirect or authentication challenge describes only that response. Check upstream request IDs, clock offsets, Exchange HttpProxy and endpoint telemetry before attributing a request.</p></section>
+<section><h2>3. Unusual request patterns</h2>
+<p>$($alerts.Count) windows for review across the full interval, including times without Defender alerts. First 30 below.</p>
+$(New-TableHtml ($alerts | Select-Object -First 30) @('MinuteUTC','Review','Families','Requests','HTTP4xx5xx','SpanSeconds') @('Minute UTC','Reason','Path families','Count','4xx/5xx','Span (s)'))
+<p>MixedPaths combines two or more tracked families per directory and peer in one UTC minute. ResourceProbe includes unexpected application or configuration paths. RepeatedPathFamily marks at least five crawler or error-page requests. Check adjacent minutes and compare with normal traffic.</p>
+<p>Health probes may be routine. Check monitor schedules, crawler identity and preceding redirects. A proxy can merge unrelated clients. These heuristics do not identify NemesIIS. See RequestPatterns.csv for all groups and IISContext.csv for request details.</p></section>
+<section><h2>4. IIS retention</h2>
+$(New-TableHtml $sites @('FirstUTC','LastUTC','Days','Gaps') @('First UTC','Last UTC','Days observed','Internal days missing'))
+<p>One row per directory. See Gaps.csv and Coverage.csv for paths and parsing errors. Check both edges of the requested interval separately. EventCounts.csv lists selected IDs.</p></section>
+<section><h2>5. Next checks</h2><p>Review IISContext.csv for nearest events and ContextIPs.csv for selected peer counts. W3C usually lacks request bodies. Preserve originals and escalate corroborated execution or persistence to incident response. This review does not assess patch status.</p>
+<p><a href="https://www.microsoft.com/en-us/security/blog/2026/12/11/critical-asp-net-iis-vulnerabilities-exploitation-mitigation-microsoft-defender-guidance/">Microsoft guidance</a> · Indicator snapshot 2026-12-15 · Independent analysis</p></section>
+</main></body></html>
+"@
+$report=Join-Path $out 'Summary.html'
+[IO.File]::WriteAllText($report,$summary,$utf)
+[pscustomobject]@{Report=$report;Days=$Days;StartUTC=$startUTC;EndUTC=$endUTC;P1=$high.Count;P2=$review.Count;Events=$stats.Events;Requests=$stats.Requests;Context=$stats.Context;Warnings=$warnings.Count}
